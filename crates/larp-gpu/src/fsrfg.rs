@@ -87,15 +87,20 @@ struct OverrideVersion {
 /// The version id `LARP_FSR_FG_VERSION` asks for (`3.1`, `4.0`, `3.1.6`: the first version
 /// the runtime offers whose name holds it), if it names one the card has. `None`: the
 /// runtime picks the newest, as without the switch.
-fn pinned_version() -> Option<(u64, String)> {
-    static PINNED: std::sync::OnceLock<Option<(u64, String)>> = std::sync::OnceLock::new();
-    PINNED
+fn pinned_version(library: ffx::Library) -> Option<(u64, String)> {
+    static AMD: std::sync::OnceLock<Option<(u64, String)>> = std::sync::OnceLock::new();
+    static DITTO: std::sync::OnceLock<Option<(u64, String)>> = std::sync::OnceLock::new();
+    let pinned = match library {
+        ffx::Library::Amd => &AMD,
+        ffx::Library::Ditto => &DITTO,
+    };
+    pinned
         .get_or_init(|| {
             let asked = std::env::var("LARP_FSR_FG_VERSION").ok()?.trim().to_owned();
             if asked.is_empty() || asked.eq_ignore_ascii_case("default") {
                 return None;
             }
-            let offered = ffx::versions(ffx::CREATE_FRAMEGENERATION);
+            let offered = ffx::versions(library, ffx::CREATE_FRAMEGENERATION);
             let found = offered.iter().find(|(_, name)| name.contains(asked.as_str())).cloned();
             match &found {
                 Some((_, name)) => tracing::info!(asked, version = %name, "FSR frame generation: version pinned by LARP_FSR_FG_VERSION"),
@@ -311,7 +316,7 @@ impl Context {
             let result = unsafe { (api.create)(&mut handle, &mut desc.header, std::ptr::null()) };
             Ok((result, handle))
         };
-        let pinned = pinned_version();
+        let pinned = pinned_version(library);
         let (mut result, mut handle) = create(pinned.as_ref().map(|(id, _)| *id))?;
         if pinned.is_some() && (result != OK || handle.is_null()) {
             // The pin refused: the runtime's own pick, as without the switch.
