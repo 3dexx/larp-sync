@@ -6,73 +6,188 @@ on:
     - cron: '7 */3 * * *'
     - cron: '37 1-23/3 * * *'
   workflow_dispatch:
+    inputs:
+      versao_publicada:
+        description: Gerar o ZIP da branch larp-integrado atual
+        type: boolean
+        default: false
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: larp-sync
   cancel-in-progress: false
 
 jobs:
-  sync:
+  build:
     runs-on: windows-latest
+    outputs:
+      commit: ${{ steps.prepare.outputs.commit }}
+      tag: ${{ steps.prepare.outputs.tag }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
           fetch-depth: 0
+          persist-credentials: false
 
-      - name: Buscar e mesclar os dois repositórios
+      - name: Preparar a versão integrada
+        id: prepare
         shell: bash
+        env:
+          USAR_PUBLICADA: ${{ inputs.versao_publicada }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-
-          git fetch --no-tags https://github.com/iceboerg00/larp-amd.git main:refs/remotes/amd/main
-          git fetch --no-tags https://github.com/gamingwithhomie/larp.git main:refs/remotes/larp/main
-          printf 'AMD: %s\nLarp: %s\n' "$(git rev-parse amd/main)" "$(git rev-parse larp/main)"
-
-          if git show-ref --verify --quiet refs/remotes/origin/larp-integrado; then
+          if [[ "$USAR_PUBLICADA" == true ]]; then
             git switch -c larp-integrado origin/larp-integrado
-          elif git show-ref --verify --quiet refs/remotes/origin/larp-integracao-inicial; then
-            git switch -c larp-integrado origin/larp-integracao-inicial
           else
-            git switch -c larp-integrado amd/main
-            git rm -r --ignore-unmatch -- .github/workflows
-            if ! git diff --cached --quiet; then
-              git commit -m 'Remover workflows importados'
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+
+            git fetch --no-tags https://github.com/iceboerg00/larp-amd.git main:refs/remotes/amd/main
+            git fetch --no-tags https://github.com/gamingwithhomie/larp.git main:refs/remotes/larp/main
+            printf 'AMD: %s\nLarp: %s\n' "$(git rev-parse amd/main)" "$(git rev-parse larp/main)"
+
+            if git show-ref --verify --quiet refs/remotes/origin/larp-integrado; then
+              git switch -c larp-integrado origin/larp-integrado
+            elif git show-ref --verify --quiet refs/remotes/origin/larp-integracao-inicial; then
+              git switch -c larp-integrado origin/larp-integracao-inicial
+            else
+              git switch -c larp-integrado amd/main
+              git rm -r --ignore-unmatch -- .github/workflows
+              if ! git diff --cached --quiet; then
+                git commit -m 'Remover workflows importados'
+              fi
             fi
+
+            for source in amd/main larp/main; do
+              if git merge-base --is-ancestor "$source" HEAD; then
+                continue
+              fi
+              if ! git merge --no-ff --no-commit "$source"; then
+                git rev-parse -q --verify MERGE_HEAD >/dev/null || exit 1
+              fi
+
+              # Evita importar automações dos repositórios de origem.
+              git rm -rf --ignore-unmatch -- .github/workflows
+              if [[ -n "$(git ls-files -u)" ]]; then
+                printf 'Conflitos no merge de %s:\n' "$source"
+                git diff --name-only --diff-filter=U
+                exit 1
+              fi
+              git commit -m "Mesclar $source"
+            done
           fi
 
-          for source in amd/main larp/main; do
-            if git merge-base --is-ancestor "$source" HEAD; then
-              continue
-            fi
-            if ! git merge --no-ff --no-commit "$source"; then
-              git rev-parse -q --verify MERGE_HEAD >/dev/null || exit 1
-            fi
-
-            # Evita importar automações dos repositórios de origem.
-            git rm -rf --ignore-unmatch -- .github/workflows
-            if [[ -n "$(git ls-files -u)" ]]; then
-              printf 'Conflitos no merge de %s:\n' "$source"
-              git diff --name-only --diff-filter=U
-              exit 1
-            fi
-            git commit -m "Mesclar $source"
-          done
-
-          publicada=$(git rev-parse -q --verify origin/larp-integrado || true)
-          if [[ "$(git rev-parse HEAD)" == "$publicada" ]]; then
-            echo 'A versão publicada já está atualizada.'
+          commit=$(git rev-parse HEAD)
+          tag="larp-integrado-${commit:0:12}"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" \
+              --json isDraft,assets \
+              --jq '(.isDraft | not) and any(.assets[]; .name == "larp-windows-amd-UPDATE.zip")' | grep -qx true; then
+            echo "O ZIP de $tag já está em Releases."
             exit 0
           fi
+          printf 'commit=%s\ntag=%s\n' "$commit" "$tag" >> "$GITHUB_OUTPUT"
 
-          if ! cargo check --workspace --locked > "$RUNNER_TEMP/larp-check.log" 2>&1; then
-            tail -80 "$RUNNER_TEMP/larp-check.log"
+          mkdir -p "$RUNNER_TEMP/larp-release"
+          publicada=$(git rev-parse -q --verify origin/larp-integrado || true)
+          if [[ "$commit" != "$publicada" ]]; then
+            if [[ -n "$publicada" ]]; then
+              git bundle create "$RUNNER_TEMP/larp-release/integracao.bundle" larp-integrado "^$publicada"
+            else
+              git bundle create "$RUNNER_TEMP/larp-release/integracao.bundle" larp-integrado
+            fi
+          fi
+
+      - name: Compilar para Windows
+        if: steps.prepare.outputs.commit != ''
+        shell: bash
+        run: |
+          if ! cargo build --release --locked -p larp > "$RUNNER_TEMP/larp-build.log" 2>&1; then
+            tail -80 "$RUNNER_TEMP/larp-build.log"
             while IFS= read -r line; do
               printf '::error::%s\n' "$line"
-            done < <(grep -E '^error|^[[:space:]]+--> |^Caused by:|^[[:space:]]+failed to' "$RUNNER_TEMP/larp-check.log" | tail -20)
+            done < <(grep -E '^error|^[[:space:]]+--> |^Caused by:|^[[:space:]]+failed to' "$RUNNER_TEMP/larp-build.log" | tail -20)
             exit 1
           fi
-          git push origin HEAD:refs/heads/larp-integrado
+
+      - name: Montar ZIP de atualização
+        if: steps.prepare.outputs.commit != ''
+        shell: pwsh
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP 'larp-package'
+          $output = Join-Path $env:RUNNER_TEMP 'larp-release'
+          $zip = Join-Path $output 'larp-windows-amd-UPDATE.zip'
+          if (-not (Test-Path 'target/release/larp.exe' -PathType Leaf)) {
+            throw 'O executável larp.exe não foi gerado.'
+          }
+          if (-not (Get-ChildItem 'target/shader-replace' -Filter '*.dxil' -Recurse -File | Select-Object -First 1)) {
+            throw 'A compilação não gerou os shaders DXIL.'
+          }
+          New-Item -ItemType Directory -Path "$stage/bin" | Out-Null
+          Copy-Item 'target/release/larp.exe' "$stage/bin/"
+          Copy-Item 'target/shader-replace' "$stage/bin/" -Recurse
+          Copy-Item 'LICENSE' "$stage/"
+          Compress-Archive -Path "$stage/bin", "$stage/LICENSE" -DestinationPath $zip
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -Encoding ascii -Path "$zip.sha256" -Value "$hash  larp-windows-amd-UPDATE.zip"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: steps.prepare.outputs.commit != ''
+        with:
+          name: larp-release
+          path: ${{ runner.temp }}/larp-release/
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: build
+    if: needs.build.outputs.commit != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: larp-release
+          path: ${{ runner.temp }}/larp-release
+      - name: Publicar em Releases
+        shell: bash
+        env:
+          COMMIT: ${{ needs.build.outputs.commit }}
+          TAG: ${{ needs.build.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$TAG" == "larp-integrado-${COMMIT:0:12}" ]]
+          dir="$RUNNER_TEMP/larp-release"
+          zip="$dir/larp-windows-amd-UPDATE.zip"
+          (cd "$dir" && sha256sum --check larp-windows-amd-UPDATE.zip.sha256)
+
+          if [[ -f "$dir/integracao.bundle" ]]; then
+            git bundle verify "$dir/integracao.bundle"
+            git fetch "$dir/integracao.bundle" refs/heads/larp-integrado:refs/heads/larp-release-source
+            [[ "$(git rev-parse larp-release-source)" == "$COMMIT" ]]
+            git push origin "$COMMIT:refs/heads/larp-integrado"
+          else
+            [[ "$(git rev-parse origin/larp-integrado)" == "$COMMIT" ]]
+          fi
+
+          title="Larp integrado para Windows (${COMMIT:0:12})"
+          notes=$(mktemp)
+          cat > "$notes" <<'EOF'
+          Baixe **larp-windows-amd-UPDATE.zip** e extraia sobre a pasta existente do **Larp** que contém a subpasta `bin`. Aceite substituir os arquivos e inicie como de costume.
+
+          O ZIP contém o executável e os shaders. Use uma instalação do Larp já configurada, com seus arquivos de execução e a pasta do jogo apontada no launcher.
+          EOF
+
+          if [[ "$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null || true)" == true ]]; then
+            gh release upload "$TAG" "$zip" "$zip.sha256" --clobber
+            gh release edit "$TAG" --draft=false --latest
+          else
+            gh release create "$TAG" "$zip" "$zip.sha256" \
+              --target "$COMMIT" --latest --title "$title" --notes-file "$notes"
+          fi
