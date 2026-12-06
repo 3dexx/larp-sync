@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+commit=$1
+base=$2
+larp=$3
+amd=$4
+repository=$5
+
+cat <<'NOTES'
+Baixe **larp-windows-amd-UPDATE.zip** e extraia sobre a pasta existente do **Larp** que contém a subpasta `bin`. Aceite substituir os arquivos e inicie como de costume.
+
+O ZIP contém o executável e os shaders. Use uma instalação do Larp já configurada, com seus arquivos de execução e a pasta do jogo apontada no launcher.
+
+## O que entrou nesta mesclagem
+NOTES
+
+origem() {
+  local nome=$1 projeto=$2 revisao=$3
+  shift 3
+  printf '\n### %s\n\n' "$nome"
+  printf 'Versão incluída: [`%s`](https://github.com/%s/commit/%s).\n\n' "${revisao:0:12}" "$projeto" "$revisao"
+
+  if [[ -z "$base" ]]; then
+    return
+  fi
+
+  local total
+  total=$(git rev-list --count --no-merges "$revisao" "^$base" "$@")
+  if [[ "$total" == 0 ]]; then
+    echo 'Nenhum commit novo desta origem nesta atualização.'
+    return
+  fi
+
+  local sha assunto
+  while IFS=$'\t' read -r sha assunto; do
+    assunto=${assunto//&/\&amp;}
+    assunto=${assunto//</\&lt;}
+    assunto=${assunto//>/\&gt;}
+    printf -- '- [`%s`](https://github.com/%s/commit/%s) <code>%s</code>\n' "${sha:0:8}" "$projeto" "$sha" "$assunto"
+  done < <(git log --no-merges -n 12 --format='%H%x09%s' "$revisao" "^$base" "$@")
+
+  if (( total > 12 )); then
+    printf '\nMostrando 12 de %s commits.\n' "$total"
+  fi
+}
+
+origem 'Larp principal' gamingwithhomie/larp "$larp"
+origem 'Fork AMD' iceboerg00/larp-amd "$amd" "^$larp"
+
+if [[ -n "$base" ]]; then
+  printf '\n[Ver todas as alterações em relação à versão anterior](https://github.com/%s/compare/%s...%s)\n' "$repository" "$base" "$commit"
+fi

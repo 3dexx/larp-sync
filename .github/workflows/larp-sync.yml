@@ -25,6 +25,8 @@ jobs:
     outputs:
       commit: ${{ steps.prepare.outputs.commit }}
       tag: ${{ steps.prepare.outputs.tag }}
+      larp: ${{ steps.prepare.outputs.larp }}
+      amd: ${{ steps.prepare.outputs.amd }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
@@ -38,14 +40,15 @@ jobs:
           USAR_PUBLICADA: ${{ inputs.versao_publicada }}
           GH_TOKEN: ${{ github.token }}
         run: |
+          git fetch --no-tags https://github.com/iceboerg00/larp-amd.git main:refs/remotes/amd/main
+          git fetch --no-tags https://github.com/gamingwithhomie/larp.git main:refs/remotes/larp/main
+
           if [[ "$USAR_PUBLICADA" == true ]]; then
             git switch -c larp-integrado origin/larp-integrado
           else
             git config user.name 'github-actions[bot]'
             git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
 
-            git fetch --no-tags https://github.com/iceboerg00/larp-amd.git main:refs/remotes/amd/main
-            git fetch --no-tags https://github.com/gamingwithhomie/larp.git main:refs/remotes/larp/main
             printf 'AMD: %s\nLarp: %s\n' "$(git rev-parse amd/main)" "$(git rev-parse larp/main)"
 
             if git show-ref --verify --quiet refs/remotes/origin/larp-integrado; then
@@ -87,7 +90,9 @@ jobs:
             echo "O ZIP de $tag já está em Releases."
             exit 0
           fi
-          printf 'commit=%s\ntag=%s\n' "$commit" "$tag" >> "$GITHUB_OUTPUT"
+          larp=$(git merge-base "$commit" larp/main)
+          amd=$(git merge-base "$commit" amd/main)
+          printf 'commit=%s\ntag=%s\nlarp=%s\namd=%s\n' "$commit" "$tag" "$larp" "$amd" >> "$GITHUB_OUTPUT"
 
           mkdir -p "$RUNNER_TEMP/larp-release"
           publicada=$(git rev-parse -q --verify origin/larp-integrado || true)
@@ -159,6 +164,8 @@ jobs:
         env:
           COMMIT: ${{ needs.build.outputs.commit }}
           TAG: ${{ needs.build.outputs.tag }}
+          LARP: ${{ needs.build.outputs.larp }}
+          AMD: ${{ needs.build.outputs.amd }}
           GH_TOKEN: ${{ github.token }}
         run: |
           [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]]
@@ -178,15 +185,19 @@ jobs:
 
           title="Larp integrado para Windows (${COMMIT:0:12})"
           notes=$(mktemp)
-          cat > "$notes" <<'EOF'
-          Baixe **larp-windows-amd-UPDATE.zip** e extraia sobre a pasta existente do **Larp** que contém a subpasta `bin`. Aceite substituir os arquivos e inicie como de costume.
-
-          O ZIP contém o executável e os shaders. Use uma instalação do Larp já configurada, com seus arquivos de execução e a pasta do jogo apontada no launcher.
-          EOF
+          previous_tag=$(gh release view --json tagName --jq .tagName 2>/dev/null || true)
+          base=''
+          if [[ "$previous_tag" =~ ^larp-integrado-[0-9a-f]{12}$ ]]; then
+            previous=$(git rev-parse -q --verify "refs/tags/$previous_tag^{commit}" || true)
+            if [[ -n "$previous" && "$previous" != "$COMMIT" ]] && git merge-base --is-ancestor "$previous" "$COMMIT"; then
+              base="$previous"
+            fi
+          fi
+          bash .github/scripts/larp-release-notes.sh "$COMMIT" "$base" "$LARP" "$AMD" "$GITHUB_REPOSITORY" > "$notes"
 
           if [[ "$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null || true)" == true ]]; then
             gh release upload "$TAG" "$zip" "$zip.sha256" --clobber
-            gh release edit "$TAG" --draft=false --latest
+            gh release edit "$TAG" --draft=false --latest --notes-file "$notes"
           else
             gh release create "$TAG" "$zip" "$zip.sha256" \
               --target "$COMMIT" --latest --title "$title" --notes-file "$notes"
