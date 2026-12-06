@@ -3,17 +3,8 @@ name: Mesclar Larp e Larp AMD
 
 on:
   schedule:
-    # 78 minutos entre verificações. A virada do dia em UTC tem um intervalo de 36 minutos.
-    - cron: '1 4,17 * * *'
-    - cron: '7 0,13 * * *'
-    - cron: '13 9,22 * * *'
-    - cron: '19 5,18 * * *'
-    - cron: '25 1,14 * * *'
-    - cron: '31 10,23 * * *'
-    - cron: '37 6,19 * * *'
-    - cron: '43 2,15 * * *'
-    - cron: '49 11 * * *'
-    - cron: '55 7,20 * * *'
+    - cron: '7 */3 * * *'
+    - cron: '37 1-23/3 * * *'
   workflow_dispatch:
 
 permissions:
