@@ -597,3 +597,13 @@ pub fn clear_motion() {}
 pub fn camera_live() -> bool {
     false
 }
+
+/// The upstream direct camera path is inactive when using the AMD input path.
+pub fn active() -> bool {
+    false
+}
+
+/// The AMD input path reads HUD state directly.
+pub fn refresh_radial_wheel_cache() -> bool {
+    is_radial_wheel_active()
+}
