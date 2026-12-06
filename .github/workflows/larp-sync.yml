@@ -67,5 +67,11 @@ jobs:
             exit 0
           fi
 
-          cargo check --workspace --locked
+          if ! cargo check --workspace --locked > "$RUNNER_TEMP/larp-check.log" 2>&1; then
+            tail -80 "$RUNNER_TEMP/larp-check.log"
+            while IFS= read -r line; do
+              printf '::error::%s\n' "$line"
+            done < <(grep -E '^error|^[[:space:]]+--> |^Caused by:|^[[:space:]]+failed to' "$RUNNER_TEMP/larp-check.log" | tail -20)
+            exit 1
+          fi
           git push origin HEAD:refs/heads/larp-integrado
