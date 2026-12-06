@@ -1,0 +1,62 @@
+# YAML · .github/workflows/larp-sync.yml · GitHub Actions
+name: Mesclar Larp e Larp AMD
+
+on:
+  schedule:
+    - cron: '23 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: larp-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          fetch-depth: 0
+
+      - name: Buscar e mesclar os dois repositórios
+        shell: bash
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+
+          git fetch --no-tags https://github.com/iceboerg00/larp-amd.git main:refs/remotes/amd/main
+          git fetch --no-tags https://github.com/gamingwithhomie/larp.git main:refs/remotes/larp/main
+          printf 'AMD: %s\nLarp: %s\n' "$(git rev-parse amd/main)" "$(git rev-parse larp/main)"
+
+          if git show-ref --verify --quiet refs/remotes/origin/larp-integrado; then
+            git switch -c larp-integrado origin/larp-integrado
+          else
+            git switch -c larp-integrado amd/main
+            git rm -r --ignore-unmatch -- .github/workflows
+            if ! git diff --cached --quiet; then
+              git commit -m 'Remover workflows importados'
+            fi
+          fi
+
+          for source in amd/main larp/main; do
+            if git merge-base --is-ancestor "$source" HEAD; then
+              continue
+            fi
+            if ! git merge --no-ff --no-commit "$source"; then
+              git rev-parse -q --verify MERGE_HEAD >/dev/null || exit 1
+            fi
+
+            # Evita importar automações dos repositórios de origem.
+            git rm -rf --ignore-unmatch -- .github/workflows
+            if [[ -n "$(git ls-files -u)" ]]; then
+              printf 'Conflitos no merge de %s:\n' "$source"
+              git diff --name-only --diff-filter=U
+              exit 1
+            fi
+            git commit -m "Mesclar $source"
+          done
+
+          git push origin HEAD:refs/heads/larp-integrado
