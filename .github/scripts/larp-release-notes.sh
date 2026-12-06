@@ -15,11 +15,34 @@ O ZIP contém o executável e os shaders. Use uma instalação do Larp já confi
 ## O que entrou nesta mesclagem
 NOTES
 
+printf '\nVersão integrada para Windows AMD: [`%s`](https://github.com/%s/commit/%s).\n' "${commit:0:12}" "$repository" "$commit"
+
+tag_de_referencia() {
+  local projeto=$1 revisao=$2 padrao=$3
+  local tags sha ref tag
+  tags=$(git ls-remote --tags "https://github.com/$projeto.git") || return 1
+
+  while read -r sha ref; do
+    tag=${ref#refs/tags/}
+    tag=${tag%'^{}'}
+    if [[ "$tag" =~ $padrao ]] && git merge-base --is-ancestor "$sha" "$revisao" 2>/dev/null; then
+      printf '%s\n' "$tag"
+      return
+    fi
+  done < <(printf '%s\n' "$tags" | LC_ALL=C sort -k2,2Vr)
+
+  return 1
+}
+
 origem() {
-  local nome=$1 projeto=$2 revisao=$3
-  shift 3
+  local nome=$1 projeto=$2 revisao=$3 padrao=$4
+  shift 4
   printf '\n### %s\n\n' "$nome"
-  printf 'Versão incluída: [`%s`](https://github.com/%s/commit/%s).\n\n' "${revisao:0:12}" "$projeto" "$revisao"
+  local tag
+  if tag=$(tag_de_referencia "$projeto" "$revisao" "$padrao"); then
+    printf 'Tag de referência: [`%s`](https://github.com/%s/tree/%s).\n\n' "$tag" "$projeto" "$tag"
+  fi
+  printf 'Commit da branch `main` incluído: [`%s`](https://github.com/%s/commit/%s).\n\n' "${revisao:0:12}" "$projeto" "$revisao"
 
   if [[ -z "$base" ]]; then
     return
@@ -45,8 +68,8 @@ origem() {
   fi
 }
 
-origem 'Larp principal' gamingwithhomie/larp "$larp"
-origem 'Fork AMD' iceboerg00/larp-amd "$amd" "^$larp"
+origem 'Larp principal' gamingwithhomie/larp "$larp" '^v[0-9]+\.[0-9]+\.[0-9]+$'
+origem 'Fork AMD' iceboerg00/larp-amd "$amd" '^v[0-9]{4}\.[0-9]{2}\.[0-9]{2}-amd-[0-9]+(\.[0-9]+)?$' "^$larp"
 
 if [[ -n "$base" ]]; then
   printf '\n[Ver todas as alterações em relação à versão anterior](https://github.com/%s/compare/%s...%s)\n' "$repository" "$base" "$commit"
