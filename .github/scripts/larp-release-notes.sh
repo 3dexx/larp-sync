@@ -72,5 +72,16 @@ origem 'Larp principal' gamingwithhomie/larp "$larp" '^v[0-9]+\.[0-9]+\.[0-9]+$'
 origem 'Fork AMD' iceboerg00/larp-amd "$amd" '^v[0-9]{4}\.[0-9]{2}\.[0-9]{2}-amd-[0-9]+(\.[0-9]+)?$' "^$larp"
 
 if [[ -n "$base" ]]; then
+
+  portados=$(git log --first-parent --no-merges --format=%b "$base..$commit" |
+    sed -nE 's/^\(cherry picked from commit ([0-9a-f]{40})\)$/\1/p')
+  if [[ -n "$portados" ]]; then
+    printf '\n### Mudanças do Larp principal incorporadas individualmente\n\n'
+    echo 'Esta edição usa o código do fork AMD como base. As mudanças abaixo foram portadas do Larp principal nesta atualização.'
+    echo
+    while IFS= read -r sha; do
+      printf -- '- [`%s`](https://github.com/gamingwithhomie/larp/commit/%s)\n' "${sha:0:8}" "$sha"
+    done <<< "$portados"
+  fi
   printf '\n[Ver todas as alterações em relação à versão anterior](https://github.com/%s/compare/%s...%s)\n' "$repository" "$base" "$commit"
 fi

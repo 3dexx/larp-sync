@@ -11,6 +11,10 @@ on:
         description: Gerar o ZIP da branch larp-integrado atual
         type: boolean
         default: false
+      versao_revisada:
+        description: Compilar a branch larp-integracao-revisada, resolvida manualmente
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -38,12 +42,16 @@ jobs:
         shell: bash
         env:
           USAR_PUBLICADA: ${{ inputs.versao_publicada }}
+          USAR_REVISADA: ${{ inputs.versao_revisada }}
           GH_TOKEN: ${{ github.token }}
         run: |
           git fetch --no-tags https://github.com/iceboerg00/larp-amd.git main:refs/remotes/amd/main
           git fetch --no-tags https://github.com/gamingwithhomie/larp.git main:refs/remotes/larp/main
 
-          if [[ "$USAR_PUBLICADA" == true ]]; then
+          if [[ "$USAR_REVISADA" == true ]]; then
+            git merge-base --is-ancestor origin/larp-integrado origin/larp-integracao-revisada
+            git switch -c larp-integrado origin/larp-integracao-revisada
+          elif [[ "$USAR_PUBLICADA" == true ]]; then
             git switch -c larp-integrado origin/larp-integrado
           else
             git config user.name 'github-actions[bot]'
