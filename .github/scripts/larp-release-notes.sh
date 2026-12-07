@@ -24,12 +24,11 @@ tag_de_referencia() {
 
   while read -r sha ref; do
     tag=${ref#refs/tags/}
-    tag=${tag%'^{}'}
     if [[ "$tag" =~ $padrao ]] && git merge-base --is-ancestor "$sha" "$revisao" 2>/dev/null; then
       printf '%s\n' "$tag"
       return
     fi
-  done < <(printf '%s\n' "$tags" | LC_ALL=C sort -k2,2Vr)
+  done < <(printf '%s\n' "$tags" | sed 's/\^{}$//' | LC_ALL=C sort -k2,2Vr)
 
   return 1
 }
