@@ -69,7 +69,7 @@ origem() {
 }
 
 origem 'Larp principal' gamingwithhomie/larp "$larp" '^v[0-9]+\.[0-9]+\.[0-9]+$'
-origem 'Fork AMD' iceboerg00/larp-amd "$amd" '^v[0-9]{4}\.[0-9]{2}\.[0-9]{2}-amd-[0-9]+(\.[0-9]+)?$' "^$larp"
+origem 'Fork AMD' iceboerg00/larp-amd "$amd" '^v[0-9]{4}\.[0-9]{2}\.[0-9]{2}-amd-[0-9]+(\.[0-9]+)*$' "^$larp"
 
 if [[ -n "$base" ]]; then
 
