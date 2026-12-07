@@ -82,9 +82,16 @@ jobs:
               # Evita importar automações dos repositórios de origem.
               git rm -rf --ignore-unmatch -- .github/workflows
               if [[ -n "$(git ls-files -u)" ]]; then
-                printf 'Conflitos no merge de %s:\n' "$source"
-                git diff --name-only --diff-filter=U
-                exit 1
+                printf '::warning::Conflitos em %s. Esta origem ficou pendente.\n' "$source"
+                {
+                  printf '### Merge pendente de `%s`\n\n' "$source"
+                  echo '```text'
+                  git diff --name-only --diff-filter=U
+                  echo '```'
+                  echo
+                } >> "$GITHUB_STEP_SUMMARY"
+                git merge --abort
+                continue
               fi
               git commit -m "Mesclar $source"
             done
@@ -94,7 +101,7 @@ jobs:
           tag="larp-integrado-${commit:0:12}"
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" \
               --json isDraft,assets \
-              --jq '(.isDraft | not) and any(.assets[]; .name == "larp-windows-amd-UPDATE.zip")' | grep -qx true; then
+              --jq '(.isDraft | not) and any(.assets[]; .name == "larp-windows-amd-UPDATE.zip") and any(.assets[]; .name == "larp.exe")' | grep -qx true; then
             echo "O ZIP de $tag já está em Releases."
             exit 0
           fi
@@ -139,11 +146,14 @@ jobs:
           }
           New-Item -ItemType Directory -Path "$stage/bin" | Out-Null
           Copy-Item 'target/release/larp.exe' "$stage/bin/"
+          Copy-Item "$stage/bin/larp.exe" "$output/"
           Copy-Item 'target/shader-replace' "$stage/bin/" -Recurse
           Copy-Item 'LICENSE' "$stage/"
           Compress-Archive -Path "$stage/bin", "$stage/LICENSE" -DestinationPath $zip
           $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
           Set-Content -Encoding ascii -Path "$zip.sha256" -Value "$hash  larp-windows-amd-UPDATE.zip"
+          $exeHash = (Get-FileHash "$output/larp.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -Encoding ascii -Path "$output/larp.exe.sha256" -Value "$exeHash  larp.exe"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: steps.prepare.outputs.commit != ''
@@ -180,7 +190,8 @@ jobs:
           [[ "$TAG" == "larp-integrado-${COMMIT:0:12}" ]]
           dir="$RUNNER_TEMP/larp-release"
           zip="$dir/larp-windows-amd-UPDATE.zip"
-          (cd "$dir" && sha256sum --check larp-windows-amd-UPDATE.zip.sha256)
+          exe="$dir/larp.exe"
+          (cd "$dir" && sha256sum --check larp-windows-amd-UPDATE.zip.sha256 larp.exe.sha256)
 
           if [[ -f "$dir/integracao.bundle" ]]; then
             git bundle verify "$dir/integracao.bundle"
@@ -203,10 +214,17 @@ jobs:
           fi
           bash .github/scripts/larp-release-notes.sh "$COMMIT" "$base" "$LARP" "$AMD" "$GITHUB_REPOSITORY" > "$notes"
 
-          if [[ "$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null || true)" == true ]]; then
-            gh release upload "$TAG" "$zip" "$zip.sha256" --clobber
-            gh release edit "$TAG" --draft=false --latest --notes-file "$notes"
+          if assets=$(gh release view "$TAG" --json assets,isDraft 2>/dev/null); then
+            for file in "$zip" "$zip.sha256" "$exe" "$exe.sha256"; do
+              name="${file##*/}"
+              if ! jq -e --arg name "$name" 'any(.assets[]; .name == $name)' <<< "$assets" >/dev/null; then
+                gh release upload "$TAG" "$file"
+              fi
+            done
+            if jq -e .isDraft <<< "$assets" >/dev/null; then
+              gh release edit "$TAG" --draft=false --latest --notes-file "$notes"
+            fi
           else
-            gh release create "$TAG" "$zip" "$zip.sha256" \
+            gh release create "$TAG" "$zip" "$zip.sha256" "$exe" "$exe.sha256" \
               --target "$COMMIT" --latest --title "$title" --notes-file "$notes"
           fi

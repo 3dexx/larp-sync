@@ -12,6 +12,10 @@ Baixe **larp-windows-amd-UPDATE.zip** e extraia sobre a pasta existente do **Lar
 
 O ZIP contém o executável e os shaders. Use uma instalação do Larp já configurada, com seus arquivos de execução e a pasta do jogo apontada no launcher.
 
+- **ZIP UPDATE** — recomendado para atualizar uma instalação AMD existente com o executável e os shaders desta versão.
+- **larp.exe** — substitua `Larp/bin/larp.exe` apenas se os shaders e as dependências dessa mesma versão já estiverem instalados.
+- **Instalação completa** — use o ZIP base do [fork AMD](https://github.com/iceboerg00/larp-amd/releases) para uma primeira instalação, depois aplique o UPDATE.
+
 ## O que entrou nesta mesclagem
 NOTES
 
