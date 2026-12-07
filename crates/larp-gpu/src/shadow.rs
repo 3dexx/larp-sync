@@ -199,9 +199,9 @@ struct Card {
 }
 
 /// Small title buffers' copies (under [`CARD_LEAST`]), alive
-/// (they stay in the PC's memory). Then, since the frame-rate line that
-/// last logged them (it takes them): 1/2 copies asked for (bound, or brought
-/// up to date) in the card's memory and in the PC's only.
+/// (they stay in the PC's memory). Then per frame line (taken): 1/2 copies
+/// asked for (bound, or brought up to date) in the card's memory and in
+/// the PC's only.
 pub(crate) static SMALL: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// Since the last frame line, why `Shadow::merge_under_writes` asked for
@@ -293,12 +293,6 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
     }
     let host = host()?;
     if !host.card_ready() {
-        return None;
-    }
-    // Below the host RAM floor (Kelvaroq 0091/0099, ported) a new card
-    // copy is not made either: the copy stays on the host. Uploads that
-    // return host memory are never gated on this.
-    if !crate::host::host_ram_ok() {
         return None;
     }
     // Only while the card has room by the layer's budget
@@ -1583,19 +1577,17 @@ pub(crate) fn let_go_idle() {
             return;
         }
         let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
-        // With the card's memory at its target, a window whose copy is in
-        // it goes after the shortest wait, whatever the PC's memory says.
-        let vram_tight = crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target());
-        let vram_idle_ms = if vram_tight { idle_ms.min(2_000) } else { idle_ms };
+        // Not taken from upstream 8265eab: letting a window in the card's memory go after 2 s
+        // when the card is at its target. An RX 6800 XT on 4.5 faulted in a freed heap of placed
+        // buffers right after loading a save (larp-amd issue 236); 4.5.1 waits as 4.4 did.
         let idle: Vec<(u64, u64)> = map
             .iter()
             .filter(|(_, s)| {
                 // A window of memory the GPU owns holds its bytes alone:
                 // kept.
-                let limit_ms = if s.mapped || s.card.is_some() { vram_idle_ms } else { idle_ms };
                 !s.owned
                     && Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), limit_ms, IDLE_FRAMES)
+                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
                     && crate::host::references(&s.buffer) == 1
             })
             .map(|(key, _)| *key)
@@ -1700,6 +1692,11 @@ pub(crate) fn memory_line() {
         numbered[3] >> 20,
         numbered[4],
         numbered[5] >> 20,
+    );
+    let [shapes, shapes_most, entries, room, free, ownerless, cap, entry_bytes] = crate::descriptor::views_counts();
+    tracing::info!(
+        "  placed views' shapes {shapes} of {shapes_most}; views table {entries} entries ({} MB of room for {room},          {free} free for reuse), {ownerless} of them views without a resource (at most {cap}, LARP_OWNERLESS_VIEWS)",
+        (room * entry_bytes) >> 20,
     );
 }
 
@@ -1996,7 +1993,7 @@ impl Shadow {
     fn owned_copy(start: u64, len: u64, window: bool) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
         let pooled = if window { None } else { crate::poolheap::buffer(start as usize, size) }.and_then(|(heap, offset)| {
-            let buffer = host()?.owned_title_buffer(size, Some((&heap, offset))).filter(|buffer| crate::poolheap::hold(buffer, &heap));
+            let buffer = host()?.uav_buffer_from(&heap, offset, size).filter(|buffer| crate::poolheap::hold(buffer, &heap));
             if buffer.is_none() {
                 crate::poolheap::refused();
             }
@@ -2004,7 +2001,7 @@ impl Shadow {
         });
         let buffer = match pooled {
             Some(buffer) => buffer,
-            None => host()?.owned_title_buffer(size, None)?,
+            None => host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?,
         };
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, the GPU's"));
         // SAFETY: a live buffer.
@@ -3780,17 +3777,6 @@ static OWNED_SENDS: Mutex<Sends> = Mutex::new(Sends {
     sends: Vec::new(),
     staging: crate::staging::Staging::new("upload memory of buffer objects and taken buffers", crate::bufobj::upload_memory),
 });
-
-pub(crate) fn trim_uploads(finished: u64, now: u64) {
-    let released = match OWNED_SENDS.try_lock() {
-        Ok(mut sends) => sends.staging.trim(finished, now),
-        Err(_) => return,
-    };
-    if !released.is_empty() {
-        tracing::debug!(arenas = released.len(), "buffer objects: released idle upload arenas");
-    }
-}
-
 /// Whether [`OWNED_SENDS`] may hold any (asked at every submission).
 static OWNED_WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 

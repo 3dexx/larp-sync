@@ -316,15 +316,14 @@ pub(crate) fn probe_view_limit() {
         // [`UNCAPPED_VIEWS`] on AMD those slots held other views: the lighting and the ray-traced
         // shadows read garbage and the picture came out black (AMD RDNA3). `LARP_VIEW_HEAP=uncapped`
         // keeps the larger heap where the card takes it.
-        let missing_wide_variants = crate::shader_replace::missing_wide_variants();
-        let views = if std::env::var("LARP_VIEW_HEAP").is_ok_and(|v| v.trim().eq_ignore_ascii_case("uncapped")) && missing_wide_variants == 0 && fits(UNCAPPED_VIEWS) {
+        let uncapped = std::env::var("LARP_VIEW_HEAP").is_ok_and(|v| v.trim().eq_ignore_ascii_case("uncapped"));
+        let views = if uncapped && fits(UNCAPPED_VIEWS) {
             UNCAPPED_VIEWS
         } else {
             PORTABLE_VIEWS
         };
         tracing::info!(
             views,
-            missing_wide_variants,
             "host view heaps: hold {views} views, view indices are clamped to the null slot at the end from the first \
              shader on"
         );
@@ -355,6 +354,14 @@ const STAGED: u32 = 1 << 18;
 /// an index a shader computes into the heap past the title's reads
 /// (`larp_shader::emit::set_view_title_limit`); the single slots and
 /// the staged views follow it.
+/// The view heap's null slot and the end of the title's slots with the
+/// heap every card takes ([`probe_view_limit`] without `LARP_VIEW_HEAP`):
+/// the shader cache's check tool translates with them (`shader_manifest`).
+#[cfg(test)]
+pub(crate) fn portable_view_limits() -> (u32, u32) {
+    (PORTABLE_VIEWS - 1, title_end(PORTABLE_VIEWS))
+}
+
 pub(super) fn title_end(size: u32) -> u32 {
     size.saturating_sub(2 + SINGLES + STAGED)
 }
@@ -1336,7 +1343,8 @@ impl HostHeap {
         let stride = view.and_then(view_stride);
         // The stride, and in the bits above `VIEW_STRIDE_BITS` whether the
         // view is a typed one of an integer format (its d16 accesses move
-        // bits); readers of the stride mask them off.
+        // bits); readers of the stride mask them off. Written only where
+        // the word changed (`LARP_OPT_VIEW_MIRROR`), marks included.
         let kind = view.map_or(0, view_kind);
         let stride_val = stride.unwrap_or(0) | kind;
         if let Some((_, _, data)) = &self.strides
@@ -1928,8 +1936,10 @@ impl HostHeap {
                 None
             } else if let Some(title) = super::structure_address(&view) {
                 // A structure view: the host top level at its address
-                // (`crate::rt`, programs that pick it from the heap).
-                crate::rt::show(handle, title, self.cpu(index)).map(|k| (Some(k), 0))
+                // (`crate::rt`, programs that pick it from the heap), its
+                // shift the mark those programs trace only a slot with.
+                crate::rt::show(handle, title, self.cpu(index))
+                    .map(|k| (Some(k), larp_shader::emit::SHIFT_STRUCTURE))
             } else if let Some(found) = judged {
                 // A placed texture of the registry (every such record was
                 // judged above): the texture `crate::texevents::hold` found

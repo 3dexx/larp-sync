@@ -25,25 +25,27 @@
 //! those creations again, and the files are then to be deleted for a run
 //! to write anew.
 //!
-//! Three files beside the pipelines' blobs. [`FILE`]: [`TAG`], then each record
+//! Five files beside the pipelines' blobs. [`FILE`]: [`TAG`], then each record
 //! behind its length. [`SHADERS_FILE`]: the containers the records name.
 //! [`QUADS_FILE`]: the keys of the pipelines a draw asked a quad mask
-//! variant of, which the title says only at the draw ([`note_quad`]). A
+//! variant of, which the title says only at the draw ([`note_quad`]).
+//! [`DRAWN_FILE`]: the keys of the graphics pipelines a draw asked for
+//! ([`note_drawn`], `LARP_KEEP_DRAWN`). [`DISPATCHED_FILE`]: the keys of
+//! the compute pipelines a dispatch asked for ([`note_dispatched`]). A
 //! run appends what the files lack; creations are told apart by the key a
 //! title pipeline has across runs (`make::key_of`: the title's bytes can
 //! differ in their padding). The creating thread only puts its record
 //! aside ([`note`]); the files are read and written by whoever saves
-//! ([`save`]: the blobs' writer, and the end). A run's first save scans the files
+//! ([`save`]: the blobs' writer, and the end). A run's first save reads the files whole
 //! and works out every record's key, on the saving thread. A file's
 //! reading ends at the first record that does not read (one a kill cut
 //! short), and the next append writes over it.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
-use std::fs::{File, OpenOptions};
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
@@ -57,11 +59,24 @@ const TAG: &[u8; 8] = b"VICPSOS1";
 /// The containers of the listed creations' shaders, each behind its length.
 const SHADERS_FILE: &str = "created-shaders.bin";
 const SHADERS_TAG: &[u8; 8] = b"VICPSHD1";
-const CATALOG_BUFFER_CAPACITY: usize = 64 * 1024;
 /// The keys of the pipelines a draw asked a quad mask variant of, a line each.
 const QUADS_FILE: &str = "quad-pipelines.txt";
-/// The keys of the graphics pipelines a draw actually used, a line each.
+/// The keys of the graphics pipelines a draw asked for, a line each
+/// ([`note_drawn`]): the next start keeps them once made (`make::drawn_before`).
+/// A line is the key and the session it was last drawn in (`<key> <session>`);
+/// a line of the first builds has the key alone ([`drawn_list`]).
 const DRAWN_FILE: &str = "drawn-pipelines.txt";
+/// The most entries the drawn list keeps, the most recently drawn first: each
+/// kept pipeline holds its driver code in memory for the run (some 150 to 200
+/// KB of the host's and 70 KB of the card's each, measured on an RX 7800 XT).
+const DRAWN_CAP: usize = 6000;
+/// Sessions an entry of the drawn list stays without being drawn again.
+const DRAWN_AGE: u32 = 10;
+/// The keys of the compute pipelines a dispatch asked for, a line each
+/// ([`note_dispatched`]): a `drawn` hold makes those first
+/// (`make::hold_drawn`). Appended to, never aged or capped: the title's
+/// compute pipelines are one set of some 2,700, all created before its world.
+const DISPATCHED_FILE: &str = "dispatched-pipelines.txt";
 
 /// The stages a record names, by their number in it.
 const STAGES: [&str; 8] = ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
@@ -153,24 +168,13 @@ struct Noted {
     keys: HashSet<String>,
     fresh: Vec<(String, Vec<u8>)>,
     shaders: HashSet<String>,
-    fresh_shaders: Vec<Arc<Shader>>,
+    fresh_shaders: Vec<(String, Vec<u8>)>,
     quads: HashSet<String>,
     fresh_quads: Vec<String>,
     drawn: HashSet<String>,
     fresh_drawn: Vec<String>,
-}
-
-impl Noted {
-    fn note(&mut self, key: &str, record: &Record, shaders: &[Arc<Shader>]) {
-        if self.keys.insert(key.to_owned()) {
-            self.fresh.push((key.to_owned(), record.body()));
-            for shader in shaders {
-                if self.shaders.insert(shader.hash.clone()) {
-                    self.fresh_shaders.push(Arc::clone(shader));
-                }
-            }
-        }
-    }
+    dispatched: HashSet<String>,
+    fresh_dispatched: Vec<String>,
 }
 
 static NOTED: Mutex<Option<Noted>> = Mutex::new(None);
@@ -184,7 +188,15 @@ pub(crate) fn note(key: &str, record: &Record, shaders: &[Arc<Shader>]) {
         return;
     }
     let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
-    noted.get_or_insert_with(Noted::default).note(key, record, shaders);
+    let noted = noted.get_or_insert_with(Noted::default);
+    if noted.keys.insert(key.to_owned()) {
+        noted.fresh.push((key.to_owned(), record.body()));
+        for s in shaders {
+            if noted.shaders.insert(s.hash.clone()) {
+                noted.fresh_shaders.push((s.hash.clone(), s.container.clone()));
+            }
+        }
+    }
 }
 
 /// A draw asked for the quad mask variant of the pipeline with `key`.
@@ -199,8 +211,8 @@ pub(crate) fn note_quad(key: &str) {
     }
 }
 
-/// A draw asked for the graphics pipeline with `key` (called at most once per
-/// pipeline per run from `make::ready`).
+/// A draw asked for the graphics pipeline with `key` (its first ask in
+/// this run, `make::ready`).
 pub(crate) fn note_drawn(key: &str) {
     if super::blobs::dir().is_none() {
         return;
@@ -212,106 +224,65 @@ pub(crate) fn note_drawn(key: &str) {
     }
 }
 
+/// A dispatch asked for the compute pipeline with `key` (its first ask in
+/// this run, `make::ready`).
+pub(crate) fn note_dispatched(key: &str) {
+    if super::blobs::dir().is_none() {
+        return;
+    }
+    let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+    let noted = noted.get_or_insert_with(Noted::default);
+    if noted.dispatched.insert(key.to_owned()) {
+        noted.fresh_dispatched.push(key.to_owned());
+    }
+}
+
 /// Whether anything waits for a save.
 pub(crate) fn waiting() -> bool {
-    NOTED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .is_some_and(|n| {
-            !n.fresh.is_empty()
-                || !n.fresh_shaders.is_empty()
-                || !n.fresh_quads.is_empty()
-                || !n.fresh_drawn.is_empty()
-        })
+    NOTED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|n| {
+        !n.fresh.is_empty()
+            || !n.fresh_shaders.is_empty()
+            || !n.fresh_quads.is_empty()
+            || !n.fresh_drawn.is_empty()
+            || !n.fresh_dispatched.is_empty()
+    })
 }
 
 /// The files as the saves of this run know them: the keys of the list's
 /// records, the hashes of the stored containers, each file's length up to
-/// its last whole record, the pipelines with a quad mask variant, and the
-/// graphics pipelines draws asked for.
+/// its last whole record, and the pipelines with a quad mask variant.
 struct Disk {
     keys: HashSet<String>,
     whole: u64,
     shaders: HashSet<String>,
     shaders_whole: u64,
     quads: HashSet<String>,
-    drawn: HashSet<String>,
+    /// The drawn list was written anew this run (its aged and capped
+    /// entries, [`drawn_kept`]); later saves append.
+    drawn_rewritten: bool,
+    /// The compute pipelines a dispatch of some run asked for.
+    dispatched: HashSet<String>,
 }
 
 static DISK: Mutex<Option<Disk>> = Mutex::new(None);
 
-impl Disk {
-    fn read(dir: &Path) -> io::Result<Self> {
-        let bytes = match std::fs::read(dir.join(FILE)) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
-            Err(error) => return Err(error),
-        };
-        let mut keys = HashSet::new();
-        let whole = visit_listed(&bytes, |record| { keys.insert(record.key()); });
-        drop(bytes);
-        let (shaders, shaders_whole) = shader_index(&dir.join(SHADERS_FILE))?;
-        Ok(Self {
-            keys,
-            whole,
-            shaders,
-            shaders_whole,
-            quads: read_key_file(dir, QUADS_FILE),
-            drawn: read_key_file(dir, DRAWN_FILE),
-        })
-    }
-}
-
-fn open_at(path: &Path, whole: u64) -> io::Result<File> {
-    let mut file = OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
-    file.set_len(whole)?;
-    file.seek(SeekFrom::Start(whole))?;
-    Ok(file)
-}
-
-fn buffered_writer<W: Write>(file: W) -> BufWriter<W> {
-    BufWriter::with_capacity(CATALOG_BUFFER_CAPACITY, file)
-}
-
 /// Writes `bodies`, each behind its length, at `whole` of the file at
 /// `path` (behind `tag` in a new file); the file's length then.
-fn append<'a>(path: &Path, whole: u64, tag: &[u8; 8], bodies: impl Iterator<Item = &'a [u8]>) -> io::Result<u64> {
-    let mut out = buffered_writer(open_at(path, whole)?);
-    let end = write_records(&mut out, whole, tag, bodies).and_then(|end| {
-        out.flush()?;
-        Ok(end)
-    });
-    // Discard any unwritten buffer after an error. The next append starts
-    // at the last synced boundary and rewrites the batch from there.
-    let (file, _) = out.into_parts();
-    let end = end?;
-    file.sync_data()?;
-    Ok(end)
-}
-
-fn write_records<'a>(
-    out: &mut impl Write,
-    mut whole: u64,
-    tag: &[u8; 8],
-    bodies: impl Iterator<Item = &'a [u8]>,
-) -> io::Result<u64> {
+fn append(path: &Path, whole: u64, tag: &[u8; 8], bodies: &[(String, Vec<u8>)]) -> std::io::Result<u64> {
+    let mut out = Vec::new();
     if whole == 0 {
-        out.write_all(tag)?;
-        whole = tag.len() as u64;
+        out.extend_from_slice(tag);
     }
-    for body in bodies {
-        let len = u32::try_from(body.len())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "pipeline catalog record exceeds u32 length"))?;
-        out.write_all(&len.to_le_bytes())?;
-        out.write_all(body)?;
-        whole += 4 + u64::from(len);
+    for (_, body) in bodies {
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(body);
     }
-    Ok(whole)
-}
-
-fn append_shaders(path: &Path, whole: u64, shaders: &[Arc<Shader>]) -> io::Result<u64> {
-    append(path, whole, SHADERS_TAG, shaders.iter().map(|shader| shader.container.as_slice()))
+    let mut file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
+    file.set_len(whole)?;
+    file.seek(SeekFrom::End(0))?;
+    file.write_all(&out)?;
+    file.sync_data()?;
+    Ok(whole + out.len() as u64)
 }
 
 /// Appends what was put aside and the files lack: the containers first,
@@ -319,146 +290,158 @@ fn append_shaders(path: &Path, whole: u64, shaders: &[Arc<Shader>]) -> io::Resul
 /// it wrote and how many the list holds then; `None` with no cache folder
 /// or nothing put aside. What a failed write leaves unwritten is put aside
 /// again.
-pub(crate) fn save() -> Option<io::Result<(usize, usize)>> {
+pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
     let dir = super::blobs::dir()?;
     // Held over the writes: one save at a time.
     let mut disk = DISK.lock().unwrap_or_else(|e| e.into_inner());
-    save_to(dir, &mut disk, &NOTED, append_shaders)
-}
-
-fn save_to(
-    dir: &Path,
-    disk: &mut Option<Disk>,
-    noted: &Mutex<Option<Noted>>,
-    append_shaders: impl FnOnce(&Path, u64, &[Arc<Shader>]) -> io::Result<u64>,
-) -> Option<io::Result<(usize, usize)>> {
-    let (fresh, fresh_shaders, fresh_quads, fresh_drawn) = {
-        let mut noted = noted.lock().unwrap_or_else(|e| e.into_inner());
+    let (fresh, fresh_shaders, fresh_quads, fresh_drawn, fresh_dispatched) = {
+        let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
         let noted = noted.as_mut()?;
         (
             std::mem::take(&mut noted.fresh),
             std::mem::take(&mut noted.fresh_shaders),
             std::mem::take(&mut noted.fresh_quads),
             std::mem::take(&mut noted.fresh_drawn),
+            std::mem::take(&mut noted.fresh_dispatched),
         )
     };
-    if fresh.is_empty() && fresh_shaders.is_empty() && fresh_quads.is_empty() && fresh_drawn.is_empty() {
+    if fresh.is_empty()
+        && fresh_shaders.is_empty()
+        && fresh_quads.is_empty()
+        && fresh_drawn.is_empty()
+        && fresh_dispatched.is_empty()
+    {
         return None;
     }
-    let put_back = |new_shaders, new, new_quads: Vec<String>, new_drawn: Vec<String>| {
-        if let Some(noted) = noted.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            noted.fresh_shaders.extend::<Vec<_>>(new_shaders);
-            noted.fresh.extend::<Vec<_>>(new);
-            noted.fresh_quads.extend(new_quads);
-            noted.fresh_drawn.extend(new_drawn);
+    let disk = disk.get_or_insert_with(|| {
+        let (records, whole) = parse(&std::fs::read(dir.join(FILE)).unwrap_or_default());
+        let mut shaders = HashSet::new();
+        let shaders_whole = visit_shaders(&std::fs::read(dir.join(SHADERS_FILE)).unwrap_or_default(), |hash, _| {
+            shaders.insert(hash.to_hex()[..16].to_owned());
+        });
+        Disk {
+            keys: records.iter().map(Listed::key).collect(),
+            whole,
+            shaders,
+            shaders_whole,
+            quads: quads(),
+            drawn_rewritten: false,
+            dispatched: dispatched(),
         }
-    };
-    let disk = match disk {
-        Some(disk) => disk,
-        slot => match Disk::read(dir) {
-            Ok(index) => slot.insert(index),
-            Err(error) => {
-                put_back(fresh_shaders, fresh, fresh_quads, fresh_drawn);
-                return Some(Err(error));
-            }
-        },
-    };
-    let new_shaders: Vec<_> = fresh_shaders.into_iter().filter(|s| !disk.shaders.contains(&s.hash)).collect();
+    });
+    let new_shaders: Vec<_> = fresh_shaders.into_iter().filter(|(hash, _)| !disk.shaders.contains(hash)).collect();
     let new: Vec<_> = fresh.into_iter().filter(|(key, _)| !disk.keys.contains(key)).collect();
     let new_quads: Vec<_> = fresh_quads.into_iter().filter(|key| !disk.quads.contains(key)).collect();
-    let new_drawn: Vec<_> = fresh_drawn.into_iter().filter(|key| !disk.drawn.contains(key)).collect();
+    // Each pipeline once a run (`note_drawn`), listed already or not: its
+    // line with this session's number keeps it from ageing.
+    let new_drawn = fresh_drawn;
+    let new_dispatched: Vec<_> = fresh_dispatched.into_iter().filter(|key| !disk.dispatched.contains(key)).collect();
+    let put_back =
+        |new_shaders, new, new_quads: Vec<String>, new_drawn: Vec<String>, new_dispatched: Vec<String>| {
+            if let Some(noted) = NOTED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                noted.fresh_shaders.extend::<Vec<_>>(new_shaders);
+                noted.fresh.extend::<Vec<_>>(new);
+                noted.fresh_quads.extend(new_quads);
+                noted.fresh_drawn.extend(new_drawn);
+                noted.fresh_dispatched.extend(new_dispatched);
+            }
+        };
     if !new_shaders.is_empty() {
-        match append_shaders(&dir.join(SHADERS_FILE), disk.shaders_whole, &new_shaders) {
+        match append(&dir.join(SHADERS_FILE), disk.shaders_whole, SHADERS_TAG, &new_shaders) {
             Ok(whole) => {
                 disk.shaders_whole = whole;
-                disk.shaders.extend(new_shaders.iter().map(|s| s.hash.clone()));
+                disk.shaders.extend(new_shaders.into_iter().map(|(hash, _)| hash));
             }
             Err(e) => {
-                put_back(new_shaders, new, new_quads, new_drawn);
+                put_back(new_shaders, new, new_quads, new_drawn, new_dispatched);
                 return Some(Err(e));
             }
         }
     }
     if !new.is_empty() {
-        match append(&dir.join(FILE), disk.whole, TAG, new.iter().map(|(_, body)| body.as_slice())) {
+        match append(&dir.join(FILE), disk.whole, TAG, &new) {
             Ok(whole) => disk.whole = whole,
             Err(e) => {
-                put_back(Vec::new(), new, new_quads, new_drawn);
+                put_back(Vec::new(), new, new_quads, new_drawn, new_dispatched);
                 return Some(Err(e));
             }
         }
     }
     let count = new.len();
     disk.keys.extend(new.into_iter().map(|(key, _)| key));
+    // A line each, appended; a line a kill cut short is a key no pipeline
+    // has, read and ignored.
+    let append_lines = |file: &str, keys: &[String]| {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join(file))
+            .and_then(|mut f| f.write_all(keys.iter().map(|key| format!("{key}\n")).collect::<String>().as_bytes()))
+    };
     if !new_quads.is_empty() {
-        let written = OpenOptions::new().create(true).append(true).open(dir.join(QUADS_FILE)).and_then(|mut file| {
-            file.write_all(new_quads.iter().map(|key| format!("{key}\n")).collect::<String>().as_bytes())
-        });
-        match written {
+        match append_lines(QUADS_FILE, &new_quads) {
             Ok(()) => disk.quads.extend(new_quads),
             Err(e) => {
-                put_back(Vec::new(), Vec::new(), new_quads, new_drawn);
+                put_back(Vec::new(), Vec::new(), new_quads, new_drawn, new_dispatched);
+                return Some(Err(e));
+            }
+        }
+    }
+    if !new_dispatched.is_empty() {
+        match append_lines(DISPATCHED_FILE, &new_dispatched) {
+            Ok(()) => {
+                tracing::info!(
+                    new = new_dispatched.len(),
+                    listed_before = disk.dispatched.len(),
+                    "pipelines: the compute pipelines dispatches asked for are listed for the next start"
+                );
+                disk.dispatched.extend(new_dispatched);
+            }
+            Err(e) => {
+                put_back(Vec::new(), Vec::new(), Vec::new(), new_drawn, new_dispatched);
                 return Some(Err(e));
             }
         }
     }
     if !new_drawn.is_empty() {
-        let written = OpenOptions::new().create(true).append(true).open(dir.join(DRAWN_FILE)).and_then(|mut file| {
-            file.write_all(new_drawn.iter().map(|key| format!("{key}\n")).collect::<String>().as_bytes())
-        });
+        let (kept, session) = drawn_kept();
+        let lines = |entries: &mut dyn Iterator<Item = (&str, u32)>| {
+            entries.map(|(key, session)| format!("{key} {session}\n")).collect::<String>()
+        };
+        let fresh_lines = lines(&mut new_drawn.iter().map(|key| (key.as_str(), *session)));
+        // The run's first write puts the aged and capped list in place of
+        // the file (whole, then renamed over it), and this session's lines
+        // behind it; later writes append.
+        let written = if disk.drawn_rewritten {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join(DRAWN_FILE))
+                .and_then(|mut f| f.write_all(fresh_lines.as_bytes()))
+        } else {
+            let mut text = lines(&mut kept.iter().map(|(key, session)| (key.as_str(), *session)));
+            text.push_str(&fresh_lines);
+            let whole = dir.join(format!("{DRAWN_FILE}.new"));
+            std::fs::write(&whole, text).and_then(|()| std::fs::rename(&whole, dir.join(DRAWN_FILE)))
+        };
         match written {
-            Ok(()) => disk.drawn.extend(new_drawn),
+            Ok(()) => {
+                tracing::info!(
+                    new = new_drawn.len(),
+                    kept_from_earlier_sessions = kept.len(),
+                    session,
+                    rewritten = !disk.drawn_rewritten,
+                    "pipelines: the ones draws asked for are listed for the next start (LARP_KEEP_DRAWN)"
+                );
+                disk.drawn_rewritten = true;
+            }
             Err(e) => {
-                put_back(Vec::new(), Vec::new(), Vec::new(), new_drawn);
+                put_back(Vec::new(), Vec::new(), Vec::new(), new_drawn, Vec::new());
                 return Some(Err(e));
             }
         }
     }
     Some(Ok((count, disk.keys.len())))
-}
-
-fn read_complete(input: &mut impl Read, bytes: &mut [u8]) -> io::Result<bool> {
-    match input.read_exact(bytes) {
-        Ok(()) => Ok(true),
-        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
-        Err(error) => Err(error),
-    }
-}
-
-/// Hash the saved containers in place in the read buffer. Only complete
-/// records advance the append boundary, even when a length was torn.
-fn shader_index(path: &Path) -> io::Result<(HashSet<String>, u64)> {
-    let mut shaders = HashSet::new();
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((shaders, 0)),
-        Err(error) => return Err(error),
-    };
-    let mut reader = BufReader::with_capacity(CATALOG_BUFFER_CAPACITY, file);
-    let mut tag = [0; SHADERS_TAG.len()];
-    if !read_complete(&mut reader, &mut tag)? || &tag != SHADERS_TAG {
-        return Ok((shaders, 0));
-    }
-    let mut whole = SHADERS_TAG.len() as u64;
-    let mut length = [0; 4];
-    while read_complete(&mut reader, &mut length)? {
-        let len = u32::from_le_bytes(length);
-        let mut left = len as usize;
-        let mut hash = blake3::Hasher::new();
-        while left > 0 {
-            let bytes = reader.fill_buf()?;
-            let count = left.min(bytes.len());
-            if count == 0 {
-                return Ok((shaders, whole));
-            }
-            hash.update(&bytes[..count]);
-            reader.consume(count);
-            left -= count;
-        }
-        shaders.insert(hash.finalize().to_hex()[..16].to_owned());
-        whole += 4 + u64::from(len);
-    }
-    Ok((shaders, whole))
 }
 
 /// Visit only complete records, hashing each container once from its actual bytes.
@@ -501,17 +484,71 @@ impl<'a> ListedShaders<'a> {
 /// The keys of the pipelines a draw of some run asked a quad mask variant
 /// of.
 pub(crate) fn quads() -> HashSet<String> {
-    super::blobs::dir().map_or_else(HashSet::new, |dir| read_key_file(dir, QUADS_FILE))
+    let Some(dir) = super::blobs::dir() else { return HashSet::new() };
+    let listed = std::fs::read_to_string(dir.join(QUADS_FILE)).unwrap_or_default();
+    listed.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect()
 }
 
-/// The keys of the graphics pipelines draws of earlier runs asked for.
-pub(crate) fn drawn() -> HashSet<String> {
-    super::blobs::dir().map_or_else(HashSet::new, |dir| read_key_file(dir, DRAWN_FILE))
-}
-
-fn read_key_file(dir: &Path, file: &str) -> HashSet<String> {
-    let listed = std::fs::read_to_string(dir.join(file)).unwrap_or_default();
+/// The keys of the compute pipelines a dispatch of some run asked for
+/// ([`DISPATCHED_FILE`]).
+pub(crate) fn dispatched() -> HashSet<String> {
+    let Some(dir) = super::blobs::dir() else { return HashSet::new() };
+    let listed = std::fs::read_to_string(dir.join(DISPATCHED_FILE)).unwrap_or_default();
     listed.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect()
+}
+
+/// The keys of the graphics pipelines a draw of an earlier run asked for
+/// and the list keeps ([`drawn_kept`]), and this session's number.
+pub(crate) fn drawn() -> (HashSet<String>, u32) {
+    let (kept, session) = drawn_kept();
+    (kept.iter().map(|(key, _)| key.clone()).collect(), *session)
+}
+
+/// The drawn list as this run reads it once ([`drawn_list`] of
+/// [`DRAWN_FILE`]): what it keeps, and this session's number. The run's
+/// first save writes it back so ([`save`]).
+fn drawn_kept() -> &'static (Vec<(String, u32)>, u32) {
+    static KEPT: OnceLock<(Vec<(String, u32)>, u32)> = OnceLock::new();
+    KEPT.get_or_init(|| {
+        let text = super::blobs::dir()
+            .and_then(|dir| std::fs::read_to_string(dir.join(DRAWN_FILE)).ok())
+            .unwrap_or_default();
+        drawn_list(&text, DRAWN_CAP, DRAWN_AGE)
+    })
+}
+
+/// Reads the drawn list's `text`: each key with the last session it was
+/// drawn in (the highest of its lines), this session's number (one above
+/// the highest in the text), the entries drawn in the last `age` sessions,
+/// and of those the `cap` most recently drawn (of one session, the later
+/// lines). A line without a number (of the first builds) counts as this
+/// session's; a line a kill cut short is a key no pipeline has, kept until
+/// it ages.
+fn drawn_list(text: &str, cap: usize, age: u32) -> (Vec<(String, u32)>, u32) {
+    let lines: Vec<(&str, Option<u32>)> = text
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let key = parts.next()?;
+            Some((key, parts.next().and_then(|n| n.parse::<u32>().ok())))
+        })
+        .collect();
+    let session = lines.iter().filter_map(|&(_, n)| n).max().unwrap_or(0).saturating_add(1);
+    // Each key's last session and its last line.
+    let mut last: HashMap<&str, (u32, usize)> = HashMap::new();
+    for (at, &(key, n)) in lines.iter().enumerate() {
+        let n = n.unwrap_or(session);
+        let entry = last.entry(key).or_insert((n, at));
+        *entry = (entry.0.max(n), at);
+    }
+    let mut kept: Vec<(&str, u32, usize)> = last
+        .into_iter()
+        .filter(|&(_, (n, _))| session - n.min(session) <= age)
+        .map(|(key, (n, at))| (key, n, at))
+        .collect();
+    kept.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)));
+    kept.truncate(cap);
+    (kept.into_iter().map(|(key, n, _)| (key.to_owned(), n)).collect(), session)
 }
 
 /// One creation read back from the file.
@@ -634,12 +671,12 @@ fn listed(body: &[u8]) -> Option<Listed> {
     Some(Listed { shaders, state })
 }
 
-/// Visits each valid recipe in file order, returning the append boundary.
-/// Process one at a time so the decoded graphics state of every earlier
-/// recipe does not accumulate while the pending pipelines are made.
-fn visit_listed(bytes: &[u8], mut visit: impl FnMut(Listed)) -> u64 {
+/// The records of a file's bytes, and the length up to the last whole one
+/// (0 for a file of another tag, or none).
+fn parse(bytes: &[u8]) -> (Vec<Listed>, u64) {
+    let mut records = Vec::new();
     if !bytes.starts_with(TAG) {
-        return 0;
+        return (records, 0);
     }
     let mut at = Reader(&bytes[TAG.len()..]);
     let mut whole = TAG.len();
@@ -647,94 +684,96 @@ fn visit_listed(bytes: &[u8], mut visit: impl FnMut(Listed)) -> u64 {
         listed(body).map(|l| (len, l))
     }) {
         whole += 4 + record.0 as usize;
-        visit(record.1);
+        records.push(record.1);
     }
-    whole as u64
+    (records, whole as u64)
 }
 
-#[cfg(test)]
-fn parse(bytes: &[u8]) -> (Vec<Listed>, u64) {
-    let mut records = Vec::new();
-    let whole = visit_listed(bytes, |record| records.push(record));
-    (records, whole)
+/// Every creation the file holds; empty with no cache
+/// folder or no file.
+pub(crate) fn list() -> Vec<Listed> {
+    let Some(dir) = super::blobs::dir() else { return Vec::new() };
+    parse(&std::fs::read(dir.join(FILE)).unwrap_or_default()).0
 }
-
-/// Visits every saved creation, or nothing without a catalog file.
-pub(crate) fn visit_list(visit: impl FnMut(Listed)) {
-    if let Some(bytes) = super::blobs::dir().and_then(|dir| std::fs::read(dir.join(FILE)).ok()) {
-        visit_listed(&bytes, visit);
-    }
-}
-
-#[cfg(test)]
-#[path = "created/tests.rs"]
-mod registration_tests;
-
-#[cfg(test)]
-#[path = "created/retry_tests.rs"]
-mod retry_tests;
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn visiting_recipes_stops_at_the_start_of_a_bad_record() {
-        let recipe = [0, 0];
-        let mut file = TAG.to_vec();
-        file.extend_from_slice(&2u32.to_le_bytes());
-        file.extend_from_slice(&recipe);
-        let whole = file.len() as u64;
-        for body in [&[1, 255][..], &recipe] {
-            file.extend_from_slice(&(body.len() as u32).to_le_bytes());
-            file.extend_from_slice(body);
-        }
-        let mut visited = 0;
-        assert_eq!(visit_listed(&file, |_| visited += 1), whole);
-        assert_eq!(visited, 1);
-        assert_eq!(visit_listed(b"wrong tag", |_| panic!("unexpected recipe")), 0);
+    fn keys(list: &[(String, u32)]) -> Vec<&str> {
+        list.iter().map(|(key, _)| key.as_str()).collect()
     }
 
     #[test]
-    #[ignore = "offline timing: LARP_LIST_BENCH_DIR is a private, populated pipeline cache"]
-    fn compare_catalog_peak() {
-        let Some(dir) = std::env::var_os("LARP_LIST_BENCH_DIR").map(std::path::PathBuf::from) else { return };
-        let bytes = std::fs::read(dir.join(FILE)).unwrap();
-        let capacity = |record: &Listed| {
-            record.shaders.capacity() * std::mem::size_of::<(&str, String)>()
-                + record.shaders.iter().map(|(_, hash)| hash.capacity()).sum::<usize>()
-                + record.state.as_ref().map_or(0, |state| {
-                    state.capacity() * std::mem::size_of::<(u32, Vec<u8>)>()
-                        + state.iter().map(|(_, data)| data.capacity()).sum::<usize>()
-                })
-        };
-        let mut expected = None;
-        for visit in [false, true, true, false] {
-            let start = std::time::Instant::now();
-            let mut count = 0;
-            let mut hash = blake3::Hasher::new();
-            let mut largest = 0;
-            let mut total = 0;
-            let mut consume = |record: &Listed| {
-                count += 1;
-                hash.update(record.key().as_bytes());
-                let bytes = capacity(record);
-                total += bytes;
-                largest = largest.max(bytes);
-            };
-            let (whole, slots) = if visit {
-                (visit_listed(&bytes, |record| consume(&record)), 1)
-            } else {
-                let (records, whole) = parse(&bytes);
-                records.iter().for_each(consume);
-                (whole, records.capacity())
-            };
-            let peak = slots * std::mem::size_of::<Listed>() + if visit { largest } else { total };
-            assert!(count > 0);
-            let result = (count, whole, hash.finalize());
-            assert_eq!(*expected.get_or_insert(result), result);
-            println!("catalog visit={visit}: {count} recipes, {peak} recipe bytes live, {} ms", start.elapsed().as_millis());
+    fn drawn_list_reads_lines_of_the_first_builds_as_this_session() {
+        // The first builds wrote the key alone; blank lines and a line a
+        // kill cut short (a key without its number) read as keys.
+        let (kept, session) = drawn_list("aaa\n\nbbb\nccc\n", DRAWN_CAP, DRAWN_AGE);
+        assert_eq!(session, 1);
+        assert_eq!(kept.len(), 3);
+        assert!(kept.iter().all(|&(_, n)| n == 1));
+        // Mixed: unnumbered lines count as the session after the highest.
+        let (kept, session) = drawn_list("aaa 3\nbbb\nccc 2 \n  ddd   1\neee x\n", DRAWN_CAP, DRAWN_AGE);
+        assert_eq!(session, 4);
+        let get = |k: &str| kept.iter().find(|(key, _)| key == k).map(|&(_, n)| n);
+        assert_eq!(get("aaa"), Some(3));
+        assert_eq!(get("bbb"), Some(4));
+        assert_eq!(get("ccc"), Some(2));
+        assert_eq!(get("ddd"), Some(1));
+        assert_eq!(get("eee"), Some(4));
+        assert_eq!(drawn_list("", DRAWN_CAP, DRAWN_AGE), (Vec::new(), 1));
+    }
+
+    #[test]
+    fn drawn_list_keeps_a_key_by_its_last_session() {
+        let (kept, session) = drawn_list("aaa 1\nbbb 2\naaa 5\nbbb 1\n", DRAWN_CAP, DRAWN_AGE);
+        assert_eq!(session, 6);
+        assert_eq!(kept, vec![("aaa".to_owned(), 5), ("bbb".to_owned(), 2)]);
+    }
+
+    #[test]
+    fn drawn_list_drops_entries_not_drawn_for_more_than_its_age() {
+        // Session 13: drawn in 3 (10 sessions ago) stays, in 2 (11 ago) goes.
+        let text = "old 2\nedge 3\nnew 12\n";
+        let (kept, session) = drawn_list(text, DRAWN_CAP, 10);
+        assert_eq!(session, 13);
+        assert_eq!(keys(&kept), ["new", "edge"]);
+        // Drawn again since: its later line keeps it.
+        let (kept, _) = drawn_list("old 2\nnew 12\nold 11\n", DRAWN_CAP, 10);
+        assert_eq!(keys(&kept), ["new", "old"]);
+    }
+
+    #[test]
+    fn drawn_list_caps_at_the_most_recently_drawn() {
+        let mut text = String::new();
+        for i in 0..10 {
+            text.push_str(&format!("s1-{i} 1\n"));
         }
+        for i in 0..10 {
+            text.push_str(&format!("s2-{i} 2\n"));
+        }
+        let (kept, session) = drawn_list(&text, 15, DRAWN_AGE);
+        assert_eq!(session, 3);
+        assert_eq!(kept.len(), 15);
+        // All of session 2, then session 1's later lines.
+        assert!(kept[..10].iter().all(|(key, n)| key.starts_with("s2-") && *n == 2));
+        assert_eq!(keys(&kept[10..]), ["s1-9", "s1-8", "s1-7", "s1-6", "s1-5"]);
+        // The real cap, and a list written back reads the same.
+        let mut many = String::new();
+        for i in 0..(DRAWN_CAP + 500) {
+            many.push_str(&format!("k{i} {}\n", 1 + i / 1000));
+        }
+        let (kept, session) = drawn_list(&many, DRAWN_CAP, DRAWN_AGE);
+        assert_eq!(kept.len(), DRAWN_CAP);
+        assert_eq!(session, 8);
+        let written: String = kept.iter().map(|(key, n)| format!("{key} {n}\n")).collect();
+        let (again, session_again) = drawn_list(&written, DRAWN_CAP, DRAWN_AGE);
+        assert_eq!(session_again, session);
+        let mut a = kept.clone();
+        let mut b = again;
+        a.sort();
+        b.sort();
+        assert_eq!(a, b);
     }
 
     #[test]
@@ -755,40 +794,108 @@ mod tests {
         for _ in 0..2 { assert!(Arc::ptr_eq(&live, &stored.resolve("pixel", &live.hash).unwrap())); }
     }
 
+    /// Every listed pixel program with a kill whose killed lanes go on with their quad, in
+    /// both forms (`LARP_NO_LIVE_QUADS`): as the translator makes it by default, where the
+    /// kill asks the quad's four lanes (`isHelperLane`, `QuadReadLaneAt`) or every lane
+    /// goes on, and with the lanes leaving at the kill, where no kill does either and the
+    /// program still translates. Names the two programs of issue #353 if the list has them.
     #[test]
-    fn drawn_pipeline_keys_save_deduplicate_and_reload() {
-        let dir = std::env::temp_dir().join(format!(
-            "larp-drawn-keys-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let noted = Mutex::new(Some(Noted {
-            drawn: HashSet::from(["aaa".to_owned(), "bbb".to_owned()]),
-            fresh_drawn: vec!["aaa".to_owned(), "bbb".to_owned()],
-            ..Noted::default()
-        }));
-        let mut disk = None;
-        assert!(matches!(save_to(&dir, &mut disk, &noted, append_shaders), Some(Ok((0, 0)))));
-        assert_eq!(
-            read_key_file(&dir, DRAWN_FILE),
-            HashSet::from(["aaa".to_owned(), "bbb".to_owned()])
-        );
-        // Re-noting an existing key and a new key appends only the new key on disk.
-        {
-            let mut guard = noted.lock().unwrap();
-            let n = guard.as_mut().unwrap();
-            n.fresh_drawn.push("aaa".to_owned());
-            n.fresh_drawn.push("ccc".to_owned());
+    #[ignore = "offline: LARP_LIST_BENCH_DIR is a private, populated pipeline cache"]
+    fn listed_pixel_programs_translate_without_live_quads() {
+        use larp_shader::emit::{live_quad_kills, live_quads_lowered, translate, translate_leaving_at_kills};
+        let Some(dir) = std::env::var_os("LARP_LIST_BENCH_DIR").map(std::path::PathBuf::from) else { return };
+        let bytes = std::fs::read(dir.join(SHADERS_FILE)).unwrap();
+        let stored = ListedShaders::new(&bytes);
+        let [mut programs, mut kills, mut asked, mut went_on, mut changed, mut failed] = [0usize; 6];
+        let mut named = Vec::new();
+        for (short, (_, container, _)) in &stored.0 {
+            let n = live_quad_kills(container);
+            if n == 0 {
+                continue;
+            }
+            let Ok(live) = translate(container) else { continue };
+            let [quads, all] = live_quads_lowered();
+            // (One that fell back by itself is in the other form already.)
+            if quads + all == 0 {
+                continue;
+            }
+            programs += 1;
+            kills += n;
+            asked += quads as usize;
+            went_on += all as usize;
+            match translate_leaving_at_kills(container) {
+                Ok(left) => {
+                    assert_eq!(live_quads_lowered(), [0, 0], "{short}: a kill still asks its quad");
+                    changed += usize::from(left.dxil != live.dxil);
+                    if ["c10e7d95d8266d2a", "43fc2af1f70920f1"].contains(&short.as_str()) {
+                        named.push(format!("{short}: {quads} kills ask their quad, {} -> {} bytes", live.dxil.len(), left.dxil.len()));
+                    }
+                }
+                Err(e) => {
+                    failed += 1;
+                    println!("{short}: does not translate with its killed lanes leaving at the kill: {e}");
+                }
+            }
         }
-        assert!(matches!(save_to(&dir, &mut disk, &noted, append_shaders), Some(Ok((0, 0)))));
-        let raw = std::fs::read_to_string(dir.join(DRAWN_FILE)).unwrap();
-        let lines: Vec<&str> = raw.lines().collect();
-        assert_eq!(lines, vec!["aaa", "bbb", "ccc"]);
-        let _ = std::fs::remove_dir_all(&dir);
+        println!(
+            "containers={} pixel programs in the live-quads form={programs} (kills {kills}: {asked} ask their quad, \
+             {went_on} have every lane go on); with the lanes leaving at the kill: {changed} differ, {failed} do not translate",
+            stored.0.len()
+        );
+        for line in &named {
+            println!("{line}");
+        }
+        assert!(programs > 0, "the list has no pixel program in the live-quads form");
+        assert_eq!(failed, 0);
+        assert_eq!(changed, programs, "a program is the same in both forms");
+    }
+
+    /// Which of the pixel programs named in device-removed reports are in the live-quads form,
+    /// and the DXIL size of both forms. Prints only; for picking `LARP_NO_LIVE_QUADS`' default.
+    #[test]
+    #[ignore = "offline: LARP_LIST_BENCH_DIR is a private, populated pipeline cache"]
+    fn crash_programs_in_the_live_quads_form() {
+        use larp_shader::emit::{live_quad_kills, live_quads_lowered, translate, translate_leaving_at_kills};
+        let Some(dir) = std::env::var_os("LARP_LIST_BENCH_DIR").map(std::path::PathBuf::from) else { return };
+        let bytes = std::fs::read(dir.join(SHADERS_FILE)).unwrap();
+        let stored = ListedShaders::new(&bytes);
+        let named = ["c10e7d95d8266d2a", "43fc2af1f70920f1", "a686a374bbf863c1", "59b1ba494f18c894"];
+        let [mut form, mut bytes_live, mut bytes_left] = [0usize; 3];
+        for (short, (_, container, _)) in &stored.0 {
+            let watched = named.contains(&short.as_str());
+            let kills = live_quad_kills(container);
+            if kills == 0 {
+                if watched {
+                    println!("{short}: no kill in the live-quads form");
+                }
+                continue;
+            }
+            let Ok(live) = translate(container) else { continue };
+            let [quads, all] = live_quads_lowered();
+            if quads + all == 0 {
+                if watched {
+                    println!("{short}: {kills} kills, but it translated in the other form already");
+                }
+                continue;
+            }
+            form += 1;
+            let Ok(left) = translate_leaving_at_kills(container) else { continue };
+            bytes_live += live.dxil.len();
+            bytes_left += left.dxil.len();
+            if watched {
+                println!(
+                    "{short}: {kills} kills ({quads} ask their quad, {all} have every lane go on), dxil {} -> {} bytes",
+                    live.dxil.len(),
+                    left.dxil.len()
+                );
+            }
+        }
+        for short in named {
+            if !stored.0.contains_key(short) {
+                println!("{short}: not in this cache");
+            }
+        }
+        println!("pixel programs in the live-quads form: {form}; dxil {bytes_live} -> {bytes_left} bytes in all");
     }
 
     #[test]
